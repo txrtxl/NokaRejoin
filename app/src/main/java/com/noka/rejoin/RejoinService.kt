@@ -7,6 +7,8 @@ import android.os.Build
 class RejoinService : Service() {
     @Volatile private var running = false
     private val lastStart = HashMap<String, Long>()
+    private val noConn = HashMap<String, Long>()
+    private val GRACE = 150_000L // ignore connection checks this long after a launch
 
     override fun onBind(i: Intent?) = null
 
@@ -30,25 +32,34 @@ class RejoinService : Service() {
             val link = p.getString("link", "")!!.trim()
             val checkSec = p.getInt("check", 30).coerceAtLeast(5)
             val restartMin = p.getInt("restart", 0)
-            for (pkg in pkgs) {
+            val auto = p.getBoolean("auto", false)
+            val noConnSec = p.getInt("noconn", 120).coerceAtLeast(30)
+            val st = Probe.all(pkgs, false)
+            if (st != null) for (s in st) {
                 if (!running) return
                 val now = System.currentTimeMillis()
-                val alive = isAlive(pkg)
-                val due = restartMin > 0 && now - (lastStart[pkg] ?: 0L) > restartMin * 60_000L
-                if (!alive || due) {
-                    if (alive) Shell.su("am force-stop $pkg")
-                    launch(pkg, link)
-                    lastStart[pkg] = System.currentTimeMillis()
+                val started = lastStart.getOrPut(s.pkg) { now }
+                var why: String? = null
+                if (s.pid == null) {
+                    why = "not running"
+                } else {
+                    if (restartMin > 0 && now - started > restartMin * 60_000L) why = "restart timer"
+                    if (auto && s.gameUdp == 0 && now - started > GRACE) {
+                        val since = noConn.getOrPut(s.pkg) { now }
+                        if (now - since > noConnSec * 1000L) why = "no game connection for ${noConnSec}s"
+                    } else noConn.remove(s.pkg)
+                }
+                if (why != null) {
+                    if (s.pid != null) Shell.su("am force-stop ${s.pkg}")
+                    launch(s.pkg, link)
+                    lastStart[s.pkg] = System.currentTimeMillis()
+                    noConn.remove(s.pkg)
+                    Probe.log(this, "${s.pkg}: $why -> relaunched")
                     sleep(8000) // stagger so clones don't all load at once
                 }
             }
             sleep(checkSec * 1000L)
         }
-    }
-
-    private fun isAlive(pkg: String): Boolean {
-        val out = Shell.su("pidof $pkg || ps -A -o NAME | grep -x $pkg") ?: return true // no root: don't spam
-        return out.isNotBlank()
     }
 
     private fun launch(pkg: String, link: String) {
